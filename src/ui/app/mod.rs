@@ -3311,12 +3311,18 @@ impl App {
     }
 
     /// Render the disclosure document and write it next to the source file.
+    /// The journal covers one session, so an existing disclosure may be the only
+    /// record of earlier work — replacing it takes the same confirmation as the
+    /// other exports.
     fn export_disclosure(&mut self) {
         let doc_id = self.file_label();
         match render_disclosure(&doc_id, &self.journal) {
             Ok(doc) => {
                 let out = self.path.with_extension("disclosure.md");
-                match std::fs::write(&out, doc.markdown.as_bytes()) {
+                if !self.export_overwrite_allowed(&out) {
+                    return;
+                }
+                match crate::fs_util::atomic_write(&out, doc.markdown.as_bytes()) {
                     Ok(()) => self.message = format!("Disclosure → {}", out.display()),
                     Err(e) => self.message = format!("Disclosure write failed: {e}"),
                 }
@@ -4719,6 +4725,43 @@ mod tests {
         assert!(!app.load_failed);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&other);
+    }
+
+    #[test]
+    fn disclosure_export_confirms_before_replacing_an_earlier_one() {
+        // The journal restarts on every open, so an existing disclosure may be
+        // the only record of an earlier session.
+        let rt = rt();
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("essay.qmd");
+        let out = dir.path().join("essay.disclosure.md");
+        let mut app = App::new("# Hi".to_string(), doc, None, rt.handle().clone());
+
+        // Nothing to replace: the first export writes straight away.
+        app.export_disclosure();
+        assert!(out.exists(), "first export didn't land: {}", app.message);
+
+        std::fs::write(&out, "an earlier session's record").unwrap();
+        app.export_disclosure();
+        assert!(
+            app.message.contains("already exists"),
+            "no overwrite prompt: {}",
+            app.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "an earlier session's record"
+        );
+
+        // Repeating the export confirms it.
+        app.export_disclosure();
+        assert!(
+            std::fs::read_to_string(&out)
+                .unwrap()
+                .contains("# How this was written"),
+            "confirmed export didn't land: {}",
+            app.message
+        );
     }
 
     #[test]

@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Disclosure overclaimed after reopening a document**: the editor's journal
+  starts fresh each time a document is opened, but the disclosure said "No AI
+  assistance was used." It now says none was *recorded*, and states that
+  earlier sessions are not included.
+- **Disclosure export replaced an earlier one without asking**: it now takes
+  the same confirmation as the HTML and text exports (export again to
+  overwrite), and writes atomically.
+- **Overlap guard skipped non-Latin replies**: an ASCII-only word count let a
+  coach reply echo a Cyrillic, Greek or Chinese draft verbatim. Both the chat
+  and structured checks now count words with the n-gram tokenizer.
+- **Headless `coach` skipped the injection screen**: the message and draft are
+  now screened before anything is sent, as in the editor. A flagged request is
+  reported as withheld, and journaled when `--journal` is set.
+- **Clippy failure on current stable Rust** (`useless_format`).
+
 ## [0.1.6] — 2026-07-27
 
 ### Added

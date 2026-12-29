@@ -13,8 +13,10 @@ use chrono::DateTime;
 use crate::core::labels::assert_no_forbidden_labels;
 use crate::core::process_event::{ProcessEvent, ProcessEventType, meta_bool, meta_string};
 
-/// The honest scoping note — friction, not proof (ADR-009).
-pub const SCOPING_NOTE: &str = "This is a record of how the piece was written in Whetstone — evidence of process, not proof of authorship. The record is local and self-reported, and is not tamper-evident: anyone with the file can edit or delete entries.";
+/// The honest scoping note — friction, not proof (ADR-009). It names the
+/// journal's coverage because the editor's journal is per-session: without
+/// that, a reopened document's record reads as its whole history.
+pub const SCOPING_NOTE: &str = "This is a record of how the piece was written in Whetstone — evidence of process, not proof of authorship. The record is local and self-reported, and is not tamper-evident: anyone with the file can edit or delete entries. It covers only the activity in the journal it was made from: the editor starts a new journal each time a document is opened, so earlier sessions are not included.";
 
 /// Composition breakdown derivable from the metadata-only event stream.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -236,7 +238,10 @@ pub fn render_disclosure(doc_id: &str, events: &[ProcessEvent]) -> Result<Disclo
     lines.push(String::new());
     let coaching = summarize_coaching(events);
     if coaching.total == 0 {
-        lines.push("No AI assistance was used.".to_string());
+        // "Recorded", not "used": the journal can't speak for other sessions.
+        lines.push(
+            "No AI assistance was recorded in the activity this document covers.".to_string(),
+        );
     } else {
         let consult_phrase = if coaching.total == 1 {
             "1 coaching consult".to_string()
@@ -460,6 +465,16 @@ mod tests {
         assert_eq!(c.paste_count, 1);
         assert_eq!(c.pastes_claimed, 0, "the stale claim must be cleared");
         assert_eq!(c.pastes_unclaimed, 1);
+    }
+
+    #[test]
+    fn empty_journal_does_not_claim_ai_was_never_used() {
+        // Reopening a document starts an empty journal, so its disclosure must
+        // not deny coaching that happened in an earlier session.
+        let doc = render_disclosure("essay.qmd", &[]).unwrap();
+        assert!(!doc.markdown.contains("No AI assistance was used"));
+        assert!(doc.markdown.contains("No AI assistance was recorded"));
+        assert!(doc.markdown.contains("earlier sessions are not included"));
     }
 
     #[test]

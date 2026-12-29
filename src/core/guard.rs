@@ -23,7 +23,7 @@ use crate::core::coaching::{
     parse_structured_coaching,
 };
 use crate::core::labels::assert_no_forbidden_labels;
-use crate::core::ngram::{extract_ngrams, ngram_overlap};
+use crate::core::ngram::{extract_ngrams, ngram_overlap, word_count};
 
 // ---------------------------------------------------------------------------
 // Untrusted-channel wrapping + injection screening
@@ -176,11 +176,9 @@ pub fn check_ngram_overlap(coaching: &StructuredCoaching, selection_text: &str) 
     for (i, obs) in coaching.observations.iter().enumerate() {
         let at = format!("observations[{i}]");
         for (value, field_name) in [(&obs.reflection, "reflection"), (&obs.question, "question")] {
-            let words: Vec<&str> = value
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|w| !w.is_empty())
-                .collect();
-            if words.len() < GUARD_NGRAM_SIZE {
+            // Count with the n-gram tokenizer: an ASCII-only count reads
+            // non-Latin text as wordless and skips the check entirely.
+            if word_count(value) < GUARD_NGRAM_SIZE {
                 continue;
             }
             let overlap = ngram_overlap(&extract_ngrams(value, GUARD_NGRAM_SIZE), &source_ngrams);
@@ -286,22 +284,17 @@ pub fn screen_chat_reply(reply: &str, context_text: &str) -> CheckResult {
             ));
         }
     }
-    if !context_text.trim().is_empty() {
-        let words: Vec<&str> = reply
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect();
-        if words.len() >= GUARD_NGRAM_SIZE {
-            let overlap = ngram_overlap(
-                &extract_ngrams(reply, GUARD_NGRAM_SIZE),
-                &extract_ngrams(context_text, GUARD_NGRAM_SIZE),
-            );
-            if overlap >= GUARD_OVERLAP_THRESHOLD {
-                let pct = (overlap * 100.0).round() as u32;
-                return Err(format!(
-                    "reply has {pct}% n-gram overlap with the draft (threshold 50%)"
-                ));
-            }
+    // Same tokenizer as the n-grams, so non-Latin replies are measured too.
+    if !context_text.trim().is_empty() && word_count(reply) >= GUARD_NGRAM_SIZE {
+        let overlap = ngram_overlap(
+            &extract_ngrams(reply, GUARD_NGRAM_SIZE),
+            &extract_ngrams(context_text, GUARD_NGRAM_SIZE),
+        );
+        if overlap >= GUARD_OVERLAP_THRESHOLD {
+            let pct = (overlap * 100.0).round() as u32;
+            return Err(format!(
+                "reply has {pct}% n-gram overlap with the draft (threshold 50%)"
+            ));
         }
     }
     Ok(())
@@ -374,6 +367,36 @@ mod tests {
             )],
         };
         assert!(check_ngram_overlap(&c, selection).is_err());
+    }
+
+    #[test]
+    fn overlap_checks_cover_non_latin_scripts() {
+        // Regression: an ASCII-only word count skipped the overlap check, so a
+        // verbatim echo of a non-Latin draft was allowed through.
+        for (draft, unrelated) in [
+            (
+                "Митохондрия является энергетической станцией клетки",
+                "Какой главный вывод должен сделать читатель?",
+            ),
+            (
+                "Το μιτοχόνδριο είναι το εργοστάσιο ενέργειας του κυττάρου",
+                "Ποιο συμπέρασμα θέλετε να βγάλει ο αναγνώστης;",
+            ),
+            ("线粒体是细胞的能量工厂", "你希望读者接受什么观点？"),
+        ] {
+            let err = screen_chat_reply(draft, draft).unwrap_err();
+            assert!(err.contains("n-gram overlap"), "{draft}: {err}");
+            assert!(screen_chat_reply(unrelated, draft).is_ok(), "{unrelated}");
+
+            let echoed = StructuredCoaching {
+                observations: vec![obs(draft, "why?")],
+            };
+            assert!(check_ngram_overlap(&echoed, draft).is_err(), "{draft}");
+            let clean = StructuredCoaching {
+                observations: vec![obs(unrelated, "why?")],
+            };
+            assert!(check_ngram_overlap(&clean, draft).is_ok(), "{unrelated}");
+        }
     }
 
     #[test]
