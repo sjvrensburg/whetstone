@@ -9,6 +9,12 @@
 //! it (`is_claimed_to_own`). The UI layer journals the returned [`Outcome`]s as
 //! metadata-only events.
 
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::core::ngram::canonical_words;
 use crate::core::ownership::{
     CLAIM_SURVIVAL_THRESHOLD, is_claimed_to_own_thresholded, survival_ratio,
 };
@@ -19,7 +25,8 @@ use crate::editor::transaction::ChangeSet;
 pub const PASTE_THRESHOLD: usize = 40;
 
 /// A tracked quarantined span. Positions are char offsets in the live document.
-#[derive(Debug, Clone)]
+/// Serialized only into the private paste-marks file, never the journal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Region {
     pub id: String,
     pub from: usize,
@@ -47,6 +54,9 @@ pub enum Outcome {
 pub struct Quarantine {
     regions: Vec<Region>,
     next_id: u64,
+    /// Prepended to region ids so they stay unique when a journal spans
+    /// sessions; a bare counter would merge two sessions' first pastes.
+    id_prefix: String,
     /// Friction-dial trigger: pastes at or above this many chars are tracked.
     paste_threshold: usize,
     /// Friction-dial claim-to-own survival floor (see `ownership`).
@@ -58,6 +68,7 @@ impl Default for Quarantine {
         Self {
             regions: Vec::new(),
             next_id: 0,
+            id_prefix: String::new(),
             paste_threshold: PASTE_THRESHOLD,
             claim_threshold: CLAIM_SURVIVAL_THRESHOLD,
         }
@@ -76,6 +87,11 @@ impl Quarantine {
         self.claim_threshold = claim_threshold;
     }
 
+    /// Scope this session's region ids (see the `id_prefix` field).
+    pub fn set_id_prefix(&mut self, prefix: String) {
+        self.id_prefix = prefix;
+    }
+
     pub fn regions(&self) -> &[Region] {
         &self.regions
     }
@@ -83,6 +99,42 @@ impl Quarantine {
     /// Replace the tracked regions wholesale (used to restore an undo snapshot).
     pub fn restore_regions(&mut self, regions: Vec<Region>) {
         self.regions = regions;
+    }
+
+    /// Re-mark regions saved by an earlier session. With `text` unchanged since
+    /// then their offsets still hold; otherwise each is searched for, and one
+    /// that no longer survives anywhere is returned as [`Outcome::Claimed`].
+    pub fn resume(&mut self, saved: Vec<Region>, text: &str, unchanged: bool) -> Vec<Outcome> {
+        let len = text.chars().count();
+        let mut outcomes = Vec::new();
+        for mut r in saved {
+            if unchanged && r.from < r.to && r.to <= len {
+                self.regions.push(r);
+                continue;
+            }
+            let mut best = 0.0f64;
+            let mut found = false;
+            for (from, to) in relocation_candidates(text, len, &r) {
+                let slice: String = text.chars().skip(from).take(to - from).collect();
+                let surv = survival_ratio(&slice, &r.original);
+                best = best.max(surv);
+                if !is_claimed_to_own_thresholded(&slice, &r.original, self.claim_threshold) {
+                    (r.from, r.to, r.survival) = (from, to, surv);
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                self.regions.push(r);
+            } else {
+                outcomes.push(Outcome::Claimed {
+                    id: r.id,
+                    survival: best,
+                    deleted: best == 0.0,
+                });
+            }
+        }
+        outcomes
     }
 
     /// The region containing `pos` (inclusive of the trailing edge).
@@ -100,7 +152,7 @@ impl Quarantine {
             return None;
         }
         self.next_id += 1;
-        let id = format!("q{}", self.next_id);
+        let id = format!("{}q{}", self.id_prefix, self.next_id);
         self.regions.push(Region {
             id: id.clone(),
             from,
@@ -161,6 +213,67 @@ impl Quarantine {
     pub fn remove(&mut self, id: &str) {
         self.regions.retain(|r| r.id != id);
     }
+}
+
+/// Spans of `text` (char offsets) where a saved region may now be, best first:
+/// a verbatim copy, the densest run of its surviving trigrams, then wherever it
+/// used to be — which still catches a paste padded word by word, since that
+/// leaves no trigram intact.
+fn relocation_candidates(text: &str, len: usize, r: &Region) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let original_len = r.original.chars().count();
+    let verbatim = (original_len > 0)
+        .then(|| {
+            text.match_indices(r.original.as_str())
+                .map(|(b, _)| text[..b].chars().count())
+                .min_by_key(|from| from.abs_diff(r.from))
+        })
+        .flatten();
+    if let Some(from) = verbatim {
+        out.push((from, from + original_len));
+    }
+    out.extend(densest_trigram_run(text, &r.original));
+    let (from, to) = (r.from.min(len), r.to.min(len));
+    if from < to {
+        out.push((from, to));
+    }
+    out
+}
+
+fn densest_trigram_run(text: &str, original: &str) -> Option<(usize, usize)> {
+    let source = canonical_words(original);
+    let wanted: HashSet<&[String]> = source.windows(3).collect();
+
+    // Canonical words with their char spans.
+    let (mut spans, mut words) = (Vec::new(), Vec::new());
+    let (mut chars, mut bytes) = (0, 0);
+    for (b, w) in text.unicode_word_indices() {
+        chars += text[bytes..b].chars().count();
+        let n = w.chars().count();
+        spans.push((chars, chars + n));
+        words.push(canonical_words(w).concat());
+        (chars, bytes) = (chars + n, b + w.len());
+    }
+
+    // Group hits, allowing gaps where the writer has inserted new wording but
+    // not so wide that an unrelated repeat elsewhere is swept in.
+    let max_gap = source.len().max(8);
+    let mut best: Option<(usize, usize, usize)> = None; // (hits, first, last)
+    let mut run: Option<(usize, usize, usize)> = None;
+    for (i, _) in words
+        .windows(3)
+        .enumerate()
+        .filter(|(_, w)| wanted.contains(w))
+    {
+        run = Some(match run {
+            Some((hits, first, last)) if i - last <= max_gap => (hits + 1, first, i),
+            _ => (1, i, i),
+        });
+        if run.map(|r| r.0) > best.map(|b| b.0) {
+            best = run;
+        }
+    }
+    best.map(|(_, first, last)| (spans[first].0, spans[last + 2].1))
 }
 
 #[cfg(test)]
@@ -248,6 +361,61 @@ mod tests {
         // First region's trailing edge stayed put (did not swallow the paste).
         let r = q.regions().first().unwrap();
         assert_eq!((r.from, r.to), (0, len));
+    }
+
+    fn saved() -> Region {
+        Region {
+            id: "s1-q1".into(),
+            from: 0,
+            to: PASTE.chars().count(),
+            original: PASTE.into(),
+            survival: 1.0,
+        }
+    }
+
+    #[test]
+    fn resume_relocates_a_region_after_an_outside_edit() {
+        let mut q = Quarantine::new();
+        // Non-ASCII before the paste: offsets are chars, not bytes.
+        let text = format!("Übërschrift — éé.\n\n{PASTE}\n\nMore of my own words.");
+        assert!(q.resume(vec![saved()], &text, false).is_empty());
+        let r = &q.regions()[0];
+        let slice: String = text.chars().skip(r.from).take(r.to - r.from).collect();
+        assert_eq!(slice, PASTE);
+    }
+
+    #[test]
+    fn resume_finds_a_partly_edited_region() {
+        let words: Vec<&str> = PASTE.split(' ').collect();
+        let edited = format!("{} indeed {}", words[..6].join(" "), words[6..].join(" "));
+        let text = format!("My own opening paragraph, written elsewhere. {edited} And an end.");
+        let mut q = Quarantine::new();
+        assert!(q.resume(vec![saved()], &text, false).is_empty());
+        let r = &q.regions()[0];
+        let slice: String = text.chars().skip(r.from).take(r.to - r.from).collect();
+        assert!(edited.starts_with(&slice[..20]), "{slice}");
+        assert!(!slice.contains("opening") && !slice.contains("And an end"));
+    }
+
+    #[test]
+    fn resume_is_not_fooled_by_word_padding() {
+        // Padding every word leaves no trigram to search for.
+        let padded = PASTE.split_whitespace().collect::<Vec<_>>().join(" and ");
+        let mut q = Quarantine::new();
+        let mut r = saved();
+        r.to = padded.chars().count();
+        assert!(q.resume(vec![r], &format!("{padded}."), false).is_empty());
+        assert_eq!(q.regions().len(), 1);
+    }
+
+    #[test]
+    fn resume_reports_a_region_that_is_gone() {
+        let mut q = Quarantine::new();
+        let out = q.resume(vec![saved()], "Nothing borrowed remains here.", false);
+        assert!(matches!(out[..], [Outcome::Claimed { .. }]), "{out:?}");
+        assert!(q.regions().is_empty());
+        // Stale offsets must never index past a shorter document.
+        assert_eq!(q.resume(vec![saved()], "", true).len(), 1);
     }
 
     #[test]

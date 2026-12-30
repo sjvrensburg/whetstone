@@ -13,7 +13,7 @@ of these invariants.
 
 ## Development setup
 
-You need a recent Rust toolchain (edition 2024, so Rust 1.85+):
+You need a recent Rust toolchain (Rust 1.89+):
 
 ```sh
 git clone https://github.com/sjvrensburg/whetstone.git

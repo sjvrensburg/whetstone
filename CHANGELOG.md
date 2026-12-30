@@ -6,11 +6,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **The journal is saved between sessions**, beside the document as
+  `<document>.journal.jsonl` (metadata only), so the disclosure covers the whole
+  piece. Session time is added up per session, and the disclosure lists what the
+  journal can't cover: text that predates it, length changes between sessions,
+  and entries that could not be read. `coach --journal` and `disclosure` accept
+  this file as well as a JSON array.
+- **Paste marks survive closing the editor.** Reopening a document used to drop
+  its quarantine. The pasted text needed to track them is kept in the user state
+  directory (`0600` on Unix), never in the journal, and deleted once resolved.
+
+### Changed
+- Typing is journaled in bursts of up to 30 seconds, not one event per key.
+- **Minimum Rust version is now declared as 1.89** (was 1.85). The old figure was
+  wrong: the grammar checker's dependencies need 1.89, so installs on 1.85–1.88
+  already failed.
+
 ### Fixed
-- **Disclosure overclaimed after reopening a document**: the editor's journal
-  starts fresh each time a document is opened, but the disclosure said "No AI
-  assistance was used." It now says none was *recorded*, and states that
-  earlier sessions are not included.
+- **Disclosure overclaimed**: it said "No AI assistance was used", which the
+  journal can't know. It now says none was *recorded*, and states that activity
+  outside Whetstone or before the journal began is not included.
 - **Disclosure export replaced an earlier one without asking**: it now takes
   the same confirmation as the HTML and text exports (export again to
   overwrite), and writes atomically.

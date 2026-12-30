@@ -21,6 +21,8 @@ Register-ArgumentCompleter -Native -CommandName 'whetstone-tui' -ScriptBlock {
 
     $completions = @(switch ($command) {
         'whetstone-tui' {
+            [CompletionResult]::new('--log-file', '--log-file', [CompletionResultType]::ParameterName, 'Write a diagnostic log here (coach errors, judge fail-opens, panics). Default: `$XDG_STATE_HOME/whetstone/whetstone.log`. Also set via `WHETSTONE_LOG_FILE`. Use `--log-file off` to disable. Top-level only — the headless subcommands stay side-effect-free (no filesystem writes), so these are not honored there and not advertised on their `--help`')
+            [CompletionResult]::new('--log-level', '--log-level', [CompletionResultType]::ParameterName, 'Log verbosity for `--log-file`: `off`, `error`, `warn`, or `info` (default `info`). Also set via `WHETSTONE_LOG_LEVEL`. Top-level only')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('-V', '-V ', [CompletionResultType]::ParameterName, 'Print version')
@@ -30,7 +32,7 @@ Register-ArgumentCompleter -Native -CommandName 'whetstone-tui' -ScriptBlock {
             [CompletionResult]::new('coach', 'coach', [CompletionResultType]::ParameterValue, 'Run one coach turn over a file, screened by the guard (+ judge if set)')
             [CompletionResult]::new('guard', 'guard', [CompletionResultType]::ParameterValue, 'Screen an arbitrary reply with the deterministic guard (+ judge if set)')
             [CompletionResult]::new('ownership', 'ownership', [CompletionResultType]::ParameterValue, 'Claim-to-own survival of an original paste within the current text')
-            [CompletionResult]::new('disclosure', 'disclosure', [CompletionResultType]::ParameterValue, 'Render a disclosure document from a journal (a JSON array of events)')
+            [CompletionResult]::new('disclosure', 'disclosure', [CompletionResultType]::ParameterValue, 'Render a disclosure document from a journal')
             [CompletionResult]::new('export', 'export', [CompletionResultType]::ParameterValue, 'Export a `.qmd` / `.md` document as HTML or plain text (no Quarto needed)')
             [CompletionResult]::new('words', 'words', [CompletionResultType]::ParameterValue, 'Word counts for a document (prose + raw + characters/lines)')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
@@ -49,7 +51,7 @@ Register-ArgumentCompleter -Native -CommandName 'whetstone-tui' -ScriptBlock {
         }
         'whetstone-tui;coach' {
             [CompletionResult]::new('--message', '--message', [CompletionResultType]::ParameterName, 'The message to send the coach')
-            [CompletionResult]::new('--journal', '--journal', [CompletionResultType]::ParameterName, 'Append a metadata-only `CoachConsult` event to this journal file, so a later `disclosure` render is honest that the coach was consulted headlessly (the agent/CI path is otherwise off-the-books). Creates the file if missing; appends to an existing JSON array. The judge fail-open path also records a `JudgeUnavailable` event')
+            [CompletionResult]::new('--journal', '--journal', [CompletionResultType]::ParameterName, 'Append a metadata-only `CoachConsult` event to this journal file, so a later `disclosure` render is honest that the coach was consulted headlessly (the agent/CI path is otherwise off-the-books). Pass the editor''s own `<document>.journal.jsonl` to include it there, or any JSON array of events. Creates the file if missing. The judge fail-open path also records a `JudgeUnavailable` event')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
@@ -69,7 +71,7 @@ Register-ArgumentCompleter -Native -CommandName 'whetstone-tui' -ScriptBlock {
             break
         }
         'whetstone-tui;disclosure' {
-            [CompletionResult]::new('--journal', '--journal', [CompletionResultType]::ParameterName, 'Path to a JSON array of `ProcessEvent`s')
+            [CompletionResult]::new('--journal', '--journal', [CompletionResultType]::ParameterName, 'The editor''s `<document>.journal.jsonl`, or a JSON array of events')
             [CompletionResult]::new('--doc-id', '--doc-id', [CompletionResultType]::ParameterName, 'Document id shown in the disclosure (default: the journal path)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
@@ -93,7 +95,7 @@ Register-ArgumentCompleter -Native -CommandName 'whetstone-tui' -ScriptBlock {
             [CompletionResult]::new('coach', 'coach', [CompletionResultType]::ParameterValue, 'Run one coach turn over a file, screened by the guard (+ judge if set)')
             [CompletionResult]::new('guard', 'guard', [CompletionResultType]::ParameterValue, 'Screen an arbitrary reply with the deterministic guard (+ judge if set)')
             [CompletionResult]::new('ownership', 'ownership', [CompletionResultType]::ParameterValue, 'Claim-to-own survival of an original paste within the current text')
-            [CompletionResult]::new('disclosure', 'disclosure', [CompletionResultType]::ParameterValue, 'Render a disclosure document from a journal (a JSON array of events)')
+            [CompletionResult]::new('disclosure', 'disclosure', [CompletionResultType]::ParameterValue, 'Render a disclosure document from a journal')
             [CompletionResult]::new('export', 'export', [CompletionResultType]::ParameterValue, 'Export a `.qmd` / `.md` document as HTML or plain text (no Quarto needed)')
             [CompletionResult]::new('words', 'words', [CompletionResultType]::ParameterValue, 'Word counts for a document (prose + raw + characters/lines)')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')

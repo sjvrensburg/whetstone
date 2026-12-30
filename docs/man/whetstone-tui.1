@@ -39,7 +39,8 @@ Screen an arbitrary reply with the deterministic guard (and the judge, if set).
 Claim\-to\-own survival of an original paste within the current text.
 .TP
 .BR disclosure " \fB\-\-journal\fR " \fIFILE\fR " [\fB\-\-doc\-id\fR " \fIID\fR "]"
-Render a disclosure document from a journal (a JSON array of process events).
+Render a disclosure document from a journal: the editor's own
+\fIFILE\fR.journal.jsonl, or a JSON array of process events.
 .TP
 .BR export " " \fIFILE\fR " [\fB\-\-format\fR " \fIhtml\fR|\fItext\fR "] [\fB\-\-out\fR " \fIFILE\fR "]"
 Export a Markdown/Quarto document as HTML or plain text (no Quarto required).
@@ -99,6 +100,13 @@ Theme, friction level, per\-instrument overrides, and grammar settings.
 .TP
 .I ~/.config/whetstone/coach\-history/
 Per\-document coach chat, keyed by absolute path. Mode \fB0600\fR on Unix.
+.TP
+.I DOCUMENT.journal.jsonl
+The process journal, beside the document. Metadata only, never prose.
+.TP
+.I ~/.local/state/whetstone/paste\-marks/
+The original text of unresolved pastes. Mode \fB0600\fR on Unix; deleted once
+every paste in the document is resolved.
 .SH KEYBINDINGS (EDITOR)
 Press \fBF1\fR in the editor for the full cheat\-sheet. Notable: \fBCtrl+S\fR/\fBCtrl+O\fR
 save/open, \fBCtrl+R\fR render with Quarto, \fBCtrl+Shift+E\fR/\fBCtrl+Shift+X\fR export

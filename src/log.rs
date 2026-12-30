@@ -166,14 +166,14 @@ pub fn init(explicit: Option<&str>, level: Option<&str>) {
     let Some(path) = resolve_path(explicit) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            eprintln!(
-                "whetstone: could not create log dir {}: {e}",
-                parent.display()
-            );
-            return;
-        }
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "whetstone: could not create log dir {}: {e}",
+            parent.display()
+        );
+        return;
     }
     // Bound growth: rotate the previous run aside so the file stays scannable.
     rotate_if_large(&path);

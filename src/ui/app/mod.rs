@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -25,11 +25,12 @@ use ratatui::text::Text;
 
 use crate::coach::{CoachClient, CoachConfig, DEFAULT_MODEL, JudgeSettings, Provider, is_env_ref};
 use crate::core::coaching::{ObservationKind, StructuredCoaching};
-use crate::core::disclosure::{Composition, render_disclosure};
+use crate::core::disclosure::{Composition, extract_claim, render_disclosure};
 use crate::core::guard::{screen_chat_reply, screen_coaching_output, screen_injection};
+use crate::core::journal::{JournalFormat, paste_never_saved};
 use crate::core::mirror::{MirrorSnapshot, format_mirror_summary};
 use crate::core::process_event::{
-    FrictionPolicy, Instrument, Location, MetaValue, ProcessEvent, ProcessEventType,
+    FrictionPolicy, Instrument, Location, Meta, MetaValue, ProcessEvent, ProcessEventType,
 };
 use crate::core::prompts::{ChatTurn, ChatTurnRole, build_chat_messages, build_coach_messages};
 use crate::editor::buffer::Buffer;
@@ -38,6 +39,7 @@ use crate::editor::transaction::{Change, ChangeSet};
 use crate::grammar::{Diagnostic, FixAction, GrammarDialect, GrammarSettings, Linter, Severity};
 use crate::instruments;
 use crate::markdown::render::{render_to_html, render_to_plain, render_to_text};
+use crate::session_store::{self, SavedMarks};
 use crate::ui::menu::{self, Menu, MenuAction};
 use crate::ui::settings::Settings;
 use crate::ui::theme::{self, Theme};
@@ -140,6 +142,12 @@ struct UndoGroup {
 
 /// Max undo depth.
 const UNDO_CAP: usize = 200;
+
+/// Typing within this many seconds is journaled as one burst.
+const BURST_SECS: i64 = 30;
+
+/// How long to wait before retrying a failed journal write.
+const JOURNAL_RETRY: Duration = Duration::from_secs(30);
 
 /// Live-preview state for the theme picker popup. `original` is restored on
 /// cancel (Esc); moving the selection applies the theme immediately.
@@ -271,6 +279,9 @@ struct IoEvent {
     path: PathBuf,
     ok: bool,
     is_save: bool,
+    /// Length of the text this save put on disk; `None` if it didn't (a failure,
+    /// an export, or a save overtaken by a newer one).
+    saved_chars: Option<u32>,
     edit_version: u64,
     message: String,
 }
@@ -370,8 +381,25 @@ pub struct App {
     /// Column where the Coach tab label ends (the click boundary in the header).
     right_tab_split: u16,
 
+    /// Every event recorded for this document, earlier sessions included.
     journal: Vec<ProcessEvent>,
     event_seq: u64,
+    /// Scopes event and region ids, so sessions sharing a journal can't clash.
+    session_id: String,
+    /// How many of `journal`'s events are already in the file beside the
+    /// document.
+    journal_flushed: usize,
+    /// Whether the journal may be written: the document exists on disk and was
+    /// readable. An abandoned buffer leaves nothing behind.
+    journal_ready: bool,
+    /// Set the existing journal file aside on the next write instead of
+    /// appending: it is damaged, or belongs to a document we've replaced.
+    journal_replace: bool,
+    /// When the oldest unwritten event was logged.
+    journal_pending_since: Option<Instant>,
+    journal_retry_at: Option<Instant>,
+    /// Where unresolved pastes are kept between sessions; `None` disables it.
+    marks_dir: Option<PathBuf>,
     quarantine: Quarantine,
     claim: Option<String>,
     gated: bool,
@@ -689,6 +717,18 @@ impl App {
             coach_input_rect: Rect::default(),
             journal: Vec::new(),
             event_seq: 0,
+            session_id: String::new(),
+            journal_flushed: 0,
+            journal_ready: false,
+            journal_replace: false,
+            journal_pending_since: None,
+            journal_retry_at: None,
+            // Tests opt in with a temp dir rather than touch the user's own.
+            marks_dir: if cfg!(test) {
+                None
+            } else {
+                session_store::marks_dir()
+            },
             quarantine,
             claim,
             gated,
@@ -759,9 +799,35 @@ impl App {
         }
     }
 
-    /// Record the session start (call once after construction).
+    /// Begin a session on the current document, resuming the journal and paste
+    /// marks earlier sessions left (call once after construction).
     pub fn start_session(&mut self) {
-        self.log_event(ProcessEventType::SessionStart, None, None, vec![]);
+        self.session_id = format!("{:x}", Utc::now().timestamp_micros());
+        self.quarantine
+            .set_id_prefix(format!("{}-", self.session_id));
+        // After a failed load the buffer isn't the document, so neither its
+        // history nor its marks apply.
+        let resume = !self.load_failed && !self.path.as_os_str().is_empty();
+        let mut notes = Vec::new();
+        if resume {
+            self.load_saved_journal(&mut notes);
+        }
+        self.journal_ready = !self.load_failed && self.file_mtime.is_some();
+        self.log_event(
+            ProcessEventType::SessionStart,
+            Some(self.buffer.len_chars() as u32),
+            None,
+            vec![],
+        );
+        if resume {
+            self.restore_marks(&mut notes);
+            if self.claim.is_none() {
+                self.claim = extract_claim(&self.journal);
+            }
+        }
+        if !notes.is_empty() {
+            self.message = format!("{} · {}", self.message, notes.join(" · "));
+        }
     }
 
     /// Append a metadata-only event to the journal. The Service (v2: a remote
@@ -773,15 +839,65 @@ impl App {
         location: Option<Location>,
         meta: Vec<(&'static str, MetaValue)>,
     ) {
-        self.event_seq += 1;
-        let id = format!("e{}", self.event_seq);
-        let ts = Utc::now().to_rfc3339();
         let mut m = crate::core::process_event::Meta::new();
         for (k, v) in meta {
             m.insert(k.into(), v);
         }
-        // Update the running mirror tallies incrementally so the status bar
-        // never rescans the whole journal.
+        self.tally(kind, size, &m);
+        self.journal_pending_since.get_or_insert_with(Instant::now);
+        let now = Utc::now();
+        if let Some(prev) = self.coalesce_target(kind, &m, now) {
+            prev.size = match (prev.size, size) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => b.or(a),
+            };
+            prev.meta = (!m.is_empty()).then_some(m);
+            return;
+        }
+        self.event_seq += 1;
+        self.journal.push(ProcessEvent {
+            id: format!("{}-e{}", self.session_id, self.event_seq),
+            ts: now.to_rfc3339(),
+            kind,
+            size,
+            location,
+            meta: if m.is_empty() { None } else { Some(m) },
+        });
+    }
+
+    /// The recent event a keystroke-rate event should fold into, so an essay
+    /// journals as bursts rather than one line per key. Only the unwritten tail
+    /// qualifies: what is on disk is append-only.
+    fn coalesce_target(
+        &mut self,
+        kind: ProcessEventType,
+        meta: &Meta,
+        now: DateTime<Utc>,
+    ) -> Option<&mut ProcessEvent> {
+        let per_key = |k| {
+            matches!(
+                k,
+                ProcessEventType::TypingBurst | ProcessEventType::RegionRevised
+            )
+        };
+        if !per_key(kind) {
+            return None;
+        }
+        let region = meta.get("regionId");
+        self.journal[self.journal_flushed..]
+            .iter_mut()
+            .rev()
+            .take_while(|e| per_key(e.kind))
+            .find(|e| e.kind == kind && e.meta.as_ref().and_then(|m| m.get("regionId")) == region)
+            .filter(|e| {
+                DateTime::parse_from_rfc3339(&e.ts)
+                    .is_ok_and(|t| now.signed_duration_since(t).num_seconds() < BURST_SECS)
+            })
+    }
+
+    /// Update the running mirror tallies incrementally so the status bar never
+    /// rescans the whole journal.
+    fn tally(&mut self, kind: ProcessEventType, size: Option<u32>, m: &Meta) {
         let region_id = || match m.get("regionId") {
             Some(MetaValue::Str(s)) => Some(s.clone()),
             _ => None,
@@ -824,14 +940,285 @@ impl App {
             }
             _ => {}
         }
-        self.journal.push(ProcessEvent {
-            id,
-            ts,
-            kind,
-            size,
-            location,
-            meta: if m.is_empty() { None } else { Some(m) },
+    }
+
+    /// Replace the journal wholesale, recomputing the tallies from it.
+    fn set_journal(&mut self, events: Vec<ProcessEvent>) {
+        self.m_typed = 0;
+        self.m_pasted = 0;
+        self.m_pastes.clear();
+        self.m_consults = 0;
+        self.m_refused = 0;
+        for e in &events {
+            self.tally(e.kind, e.size, e.meta.as_ref().unwrap_or(&Meta::new()));
+        }
+        self.journal = events;
+    }
+
+    // --- journal / paste-mark persistence -----------------------------------
+
+    /// Load the journal earlier sessions left beside the document.
+    fn load_saved_journal(&mut self, notes: &mut Vec<String>) {
+        let Some(path) = session_store::journal_path(&self.path) else {
+            return;
+        };
+        match session_store::read_journal(&path) {
+            Ok(None) => {}
+            Ok(Some(saved)) => {
+                let (n, lost) = (saved.events.len(), saved.unreadable);
+                self.set_journal(saved.events);
+                if lost == 0 && saved.format == JournalFormat::Lines {
+                    self.journal_flushed = n;
+                    return;
+                }
+                // Damaged, or not in the form we append to: the next write sets
+                // the file aside and starts a clean one from what was readable.
+                self.journal_replace = true;
+                if lost > 0 {
+                    self.log_event(ProcessEventType::JournalRecovered, Some(lost), None, vec![]);
+                    notes.push(format!("{lost} journal entries could not be read"));
+                }
+            }
+            Err(e) => {
+                self.journal_replace = true;
+                self.log_event(ProcessEventType::JournalRecovered, None, None, vec![]);
+                notes.push(format!("the saved journal could not be read ({e})"));
+            }
+        }
+    }
+
+    /// Put back the quarantine marks an earlier session left unresolved, and
+    /// settle the journal's account of any that are no longer in the document.
+    fn restore_marks(&mut self, notes: &mut Vec<String>) {
+        let open: Vec<String> = self.unresolved_pastes();
+        let mut moved_from = None;
+        let saved = self.marks_dir.as_deref().and_then(|dir| {
+            session_store::load_marks(dir, &self.path).or_else(|| {
+                let (path, marks) = session_store::find_moved_marks(dir, &open)?;
+                // A copy's original still needs its marks; a rename's doesn't.
+                moved_from = Some((path, !marks.doc.exists()));
+                Some(marks)
+            })
         });
+        let text = self.buffer.text();
+        let mut seen: Vec<String> = Vec::new();
+        if let Some(saved) = saved {
+            seen.extend(saved.regions.iter().map(|r| r.id.clone()));
+            let unchanged = saved.matches(&text);
+            for o in self.quarantine.resume(saved.regions, &text, unchanged) {
+                if let Outcome::Claimed {
+                    id,
+                    survival,
+                    deleted,
+                } = o
+                    && self.m_pastes.get(&id) == Some(&PasteState::Unclaimed)
+                {
+                    self.log_event(
+                        ProcessEventType::PasteClaimed,
+                        None,
+                        None,
+                        vec![
+                            ("regionId", MetaValue::Str(id)),
+                            ("survival", MetaValue::Num(survival)),
+                            ("deleted", MetaValue::Bool(deleted)),
+                            // The rewriting itself was not observed.
+                            ("outside", MetaValue::Bool(true)),
+                        ],
+                    );
+                }
+            }
+        }
+        // A mark on disk is a paste in the saved document, whatever the journal
+        // says: it may have been resolved in edits that were then discarded.
+        for r in self.quarantine.regions().to_vec() {
+            if self.m_pastes.get(&r.id) != Some(&PasteState::Unclaimed) {
+                self.log_quarantined(&r);
+            }
+        }
+        // Conversely, a paste that never reached disk isn't in the document.
+        let kept = self.quarantine.regions().len();
+        let mut missing = 0;
+        for id in open.into_iter().filter(|id| !seen.contains(id)) {
+            if paste_never_saved(&self.journal, &id) {
+                self.log_event(
+                    ProcessEventType::PasteRemoved,
+                    None,
+                    None,
+                    vec![("regionId", MetaValue::Str(id))],
+                );
+            } else {
+                missing += 1;
+            }
+        }
+        if let Some((old, renamed)) = moved_from
+            && let Some((dir, marks)) = self.marks_snapshot()
+            && session_store::save_marks(&dir, &marks).is_ok()
+            && renamed
+        {
+            let _ = session_store::remove_marks(&old);
+        }
+        if kept > 0 {
+            notes.push(format!("{} restored", plural(kept, "paste mark")));
+        }
+        if missing > 0 {
+            notes.push(format!(
+                "{} from another session can't be tracked here and stay listed as unresolved",
+                plural(missing, "paste")
+            ));
+        }
+    }
+
+    /// Ids of the quarantined pastes the journal still lists as unresolved.
+    fn unresolved_pastes(&self) -> Vec<String> {
+        self.m_pastes
+            .iter()
+            .filter(|(_, s)| **s == PasteState::Unclaimed)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn log_quarantined(&mut self, r: &Region) {
+        self.log_event(
+            ProcessEventType::PasteQuarantined,
+            Some((r.to - r.from) as u32),
+            Some(Location {
+                from: r.from as u32,
+                to: r.to as u32,
+            }),
+            vec![("regionId", MetaValue::Str(r.id.clone()))],
+        );
+    }
+
+    /// The marks to store alongside a save of the current buffer.
+    fn marks_snapshot(&self) -> Option<(PathBuf, SavedMarks)> {
+        let marks = SavedMarks::new(
+            &self.path,
+            &self.buffer.text(),
+            self.quarantine.regions().to_vec(),
+        );
+        Some((self.marks_dir.clone()?, marks))
+    }
+
+    /// The current document reached disk: from here the journal may too.
+    fn note_saved(&mut self, chars: u32) {
+        self.journal_ready = true;
+        self.log_event(ProcessEventType::DocumentSaved, Some(chars), None, vec![]);
+    }
+
+    /// Append unwritten events to the journal beside the document. Nothing is
+    /// written until the document itself exists on disk, nor for a session that
+    /// only looked at it — opening a file must not litter its folder.
+    fn flush_journal(&mut self) {
+        if !self.journal_ready || self.journal_flushed >= self.journal.len() {
+            return;
+        }
+        if self.journal_retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let Some(path) = session_store::journal_path(&self.path) else {
+            return;
+        };
+        let exists = path.exists();
+        if !exists {
+            self.journal_flushed = 0; // new, or deleted under us: write it all
+        }
+        let worth_writing = |e: &ProcessEvent| match e.kind {
+            ProcessEventType::SessionStart | ProcessEventType::JournalRecovered => false,
+            // Not reason enough to create a journal, but once there is one it
+            // must know the length on disk, or the next session would take this
+            // save for an edit made elsewhere.
+            ProcessEventType::DocumentSaved => exists,
+            _ => true,
+        };
+        if !self.journal[self.journal_flushed..]
+            .iter()
+            .any(worth_writing)
+        {
+            return;
+        }
+        let result = if exists && self.journal_replace {
+            session_store::set_aside(&path).map(|_| ())
+        } else {
+            Ok(())
+        }
+        .and_then(|()| session_store::append_journal(&path, &self.journal[self.journal_flushed..]));
+        match result {
+            Ok(()) => {
+                self.journal_flushed = self.journal.len();
+                self.journal_replace = false;
+                self.journal_pending_since = None;
+                self.journal_retry_at = None;
+            }
+            Err(e) => {
+                // Keep the events and try again later; the in-memory journal
+                // (and so the disclosure) is still complete for this session.
+                self.journal_retry_at = Some(Instant::now() + JOURNAL_RETRY);
+                self.message = format!("Journal not saved: {e}");
+            }
+        }
+    }
+
+    /// Write the journal when something worth keeping promptly has happened, or
+    /// the current typing burst has aged out (called from the run loop).
+    pub fn maybe_flush_journal(&mut self) {
+        if !self.journal_ready {
+            return;
+        }
+        let prompt = self.journal[self.journal_flushed.min(self.journal.len())..]
+            .iter()
+            .any(|e| {
+                !matches!(
+                    e.kind,
+                    ProcessEventType::TypingBurst
+                        | ProcessEventType::RegionRevised
+                        | ProcessEventType::SessionStart
+                        | ProcessEventType::JournalRecovered
+                )
+            });
+        let aged = self
+            .journal_pending_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(BURST_SECS as u64));
+        if prompt || aged {
+            self.flush_journal();
+        }
+    }
+
+    /// Fold in events another process appended — a headless `coach --journal`
+    /// run while the editor is open — so the disclosure doesn't omit them.
+    fn refresh_journal(&mut self) {
+        self.flush_journal();
+        if !self.journal_ready || self.journal_replace {
+            return;
+        }
+        let Some(path) = session_store::journal_path(&self.path) else {
+            return;
+        };
+        if let Ok(Some(disk)) = session_store::read_journal(&path)
+            && disk.unreadable == 0
+            && disk.format == JournalFormat::Lines
+            && disk.events.len() > self.journal_flushed
+        {
+            let unwritten = self.journal.split_off(self.journal_flushed);
+            self.journal_flushed = disk.events.len();
+            let mut events = disk.events;
+            events.extend(unwritten);
+            self.set_journal(events);
+        }
+    }
+
+    /// End the session (call once, when the editor closes). A save still in
+    /// flight is given a moment to land: the journal would otherwise miss it,
+    /// and the next session would report the writer's own save as an edit made
+    /// elsewhere.
+    pub fn finish_session(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.io_save_in_flight > 0 && Instant::now() < deadline {
+            self.drain_io_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.drain_io_events();
+        self.journal_retry_at = None;
+        self.flush_journal();
     }
 
     /// Build the current process-mirror snapshot from the running tallies.
@@ -964,15 +1351,7 @@ impl App {
             );
         }
         for r in reinstated {
-            self.log_event(
-                ProcessEventType::PasteQuarantined,
-                Some((r.to - r.from) as u32),
-                Some(Location {
-                    from: r.from as u32,
-                    to: r.to as u32,
-                }),
-                vec![("regionId", MetaValue::Str(r.id))],
-            );
+            self.log_quarantined(&r);
         }
     }
 
@@ -1363,6 +1742,7 @@ impl App {
     }
 
     fn toggle_journal(&mut self) {
+        self.refresh_journal();
         self.journal_open = !self.journal_open;
         self.journal_scroll = 0;
     }
@@ -2416,16 +2796,18 @@ impl App {
         let p = PathBuf::from(path);
         match std::fs::read_to_string(&p) {
             Ok(text) => {
+                // Before loading, so what the session resumed can be added.
+                self.message = format!("Opened {}", p.display());
                 self.load_document(text, p);
-                self.message = format!("Opened {}", self.path.display());
             }
             Err(e) => self.message = format!("Open failed: {e}"),
         }
     }
 
-    /// Replace the open document (buffer + per-document state) and start a fresh
+    /// Replace the open document (buffer + per-document state) and start a new
     /// journal session. Preferences (theme/friction) are kept.
     fn load_document(&mut self, text: String, path: PathBuf) {
+        self.flush_journal(); // the outgoing document's
         // Strip a leading UTF-8 BOM if present. Windows/PowerShell exports and
         // some editors prepend U+FEFF; without this it becomes the first buffer
         // char (a stray glyph) and is persisted back into the file on save.
@@ -2460,14 +2842,13 @@ impl App {
         self.coach_started = None;
         self.editor_scroll = 0;
         self.editor_hscroll = 0;
-        // Fresh journal + tallies for the new document.
-        self.journal.clear();
+        // Drop the old document's journal; `start_session` loads the new one's.
+        self.set_journal(Vec::new());
         self.event_seq = 0;
-        self.m_typed = 0;
-        self.m_pasted = 0;
-        self.m_pastes.clear();
-        self.m_consults = 0;
-        self.m_refused = 0;
+        self.journal_flushed = 0;
+        self.journal_replace = false;
+        self.journal_pending_since = None;
+        self.journal_retry_at = None;
         let pc0 = instruments::paragraph_count(&text);
         self.last_para_count = pc0;
         self.next_teachback = match self.friction.teachback_interval() {
@@ -2506,6 +2887,15 @@ impl App {
             return;
         }
         self.save_as_confirm_overwrite = None;
+        if target != self.path {
+            // The new file is this document, so it gets a copy of the whole
+            // journal once saved. One already there describes the file being
+            // replaced: it is set aside, not mixed in.
+            self.flush_journal();
+            self.journal_flushed = 0;
+            self.journal_ready = false;
+            self.journal_replace = true;
+        }
         self.path = target;
         // Re-baseline the mtime to the target so the external-change guard in
         // `save()` doesn't fire against an unrelated file's timestamp.
@@ -2518,6 +2908,7 @@ impl App {
     }
 
     fn open_disclosure_preview(&mut self) {
+        self.refresh_journal();
         match render_disclosure(&self.file_label(), &self.journal) {
             Ok(doc) => {
                 self.disclosure_text = doc.markdown;
@@ -3311,10 +3702,11 @@ impl App {
     }
 
     /// Render the disclosure document and write it next to the source file.
-    /// The journal covers one session, so an existing disclosure may be the only
-    /// record of earlier work — replacing it takes the same confirmation as the
+    /// An existing disclosure may hold what the journal no longer does (or edits
+    /// of the writer's own), so replacing it takes the same confirmation as the
     /// other exports.
     fn export_disclosure(&mut self) {
+        self.refresh_journal();
         let doc_id = self.file_label();
         match render_disclosure(&doc_id, &self.journal) {
             Ok(doc) => {
@@ -3820,6 +4212,9 @@ impl App {
         if is_save {
             self.io_save_in_flight = self.io_save_in_flight.saturating_add(1);
         }
+        // Taken now, not on landing: the offsets must match the bytes written.
+        let chars = self.buffer.len_chars() as u32;
+        let marks = is_save.then(|| self.marks_snapshot()).flatten();
         // Dispatch order, enforced on the worker side by `io_write_gate`.
         self.io_write_seq += 1;
         let seq = self.io_write_seq;
@@ -3835,15 +4230,24 @@ impl App {
                     path: path.clone(),
                     ok: false,
                     is_save,
+                    saved_chars: None,
                     edit_version,
                     message: format!("{failure_prefix}: worker aborted"),
                 }),
             };
+            let mut saved_chars = None;
             let (ok, message) = match ordered_atomic_write(&gate, seq, &path, &bytes) {
+                Ok(true) => {
+                    saved_chars = is_save.then_some(chars);
+                    match store_marks(&gate, seq, marks) {
+                        Ok(()) => (true, success_msg),
+                        Err(e) => (true, format!("{success_msg} · paste marks not stored: {e}")),
+                    }
+                }
                 // A superseded write reports success: the newer snapshot it
                 // stepped aside for is already on disk, so the document is
                 // saved — just not from these bytes.
-                Ok(_) => (true, success_msg),
+                Ok(false) => (true, success_msg),
                 Err(e) => (false, format!("{failure_prefix}: {e}")),
             };
             // Stage the real event; the guard sends it on drop (even on panic
@@ -3852,6 +4256,7 @@ impl App {
                 path,
                 ok,
                 is_save,
+                saved_chars,
                 edit_version,
                 message,
             });
@@ -3884,6 +4289,7 @@ impl App {
                     path: path.clone(),
                     ok: false,
                     is_save: false,
+                    saved_chars: None,
                     edit_version,
                     message: format!("{failure_prefix}: worker aborted"),
                 }),
@@ -3899,6 +4305,7 @@ impl App {
                 path,
                 ok,
                 is_save: false,
+                saved_chars: None,
                 edit_version,
                 message,
             });
@@ -3930,6 +4337,9 @@ impl App {
                     // own save for an external edit and pause with "File changed
                     // on disk". Only clearing `dirty` needs the version check.
                     self.file_mtime = file_mtime_of(&self.path);
+                    if let Some(chars) = ev.saved_chars {
+                        self.note_saved(chars);
+                    }
                     if ev.edit_version == self.edit_version {
                         self.dirty = false;
                     }
@@ -4015,6 +4425,11 @@ impl App {
             Ok(_) => {
                 self.dirty = false;
                 self.file_mtime = file_mtime_of(&self.path);
+                self.note_saved(self.buffer.len_chars() as u32);
+                let marks = self.marks_snapshot();
+                if let Err(e) = store_marks(&self.io_write_gate, self.io_write_seq, marks) {
+                    self.message = format!("Paste marks not stored: {e}");
+                }
             }
             Err(e) => self.message = format!("Save failed: {e}"),
         }
@@ -4230,13 +4645,43 @@ fn ordered_atomic_write(
     path: &Path,
     bytes: &[u8],
 ) -> std::io::Result<bool> {
+    ordered_write(gate, seq, path, || {
+        crate::fs_util::atomic_write(path, bytes)
+    })
+}
+
+/// "1 paste" / "2 pastes".
+fn plural(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Store the paste marks for a save that landed, ordered like the save itself so
+/// an overtaken worker can't put back marks for text no longer on disk.
+fn store_marks(
+    gate: &Mutex<std::collections::HashMap<PathBuf, u64>>,
+    seq: u64,
+    marks: Option<(PathBuf, SavedMarks)>,
+) -> std::io::Result<()> {
+    let Some((dir, marks)) = marks else {
+        return Ok(());
+    };
+    let path = session_store::marks_path(&dir, &marks.doc);
+    ordered_write(gate, seq, &path, || session_store::save_marks(&dir, &marks)).map(|_| ())
+}
+
+fn ordered_write(
+    gate: &Mutex<std::collections::HashMap<PathBuf, u64>>,
+    seq: u64,
+    path: &Path,
+    write: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
     // A poisoned gate means some other writer panicked mid-write; the map is
     // still a valid record of what landed, so keep saving rather than refuse.
     let mut landed = gate.lock().unwrap_or_else(|e| e.into_inner());
     if landed.get(path).is_some_and(|&s| s > seq) {
         return Ok(false);
     }
-    crate::fs_util::atomic_write(path, bytes)?;
+    write()?;
     landed.insert(path.to_path_buf(), seq);
     Ok(true)
 }
@@ -4729,8 +5174,7 @@ mod tests {
 
     #[test]
     fn disclosure_export_confirms_before_replacing_an_earlier_one() {
-        // The journal restarts on every open, so an existing disclosure may be
-        // the only record of an earlier session.
+        // An existing disclosure may record what the journal no longer holds.
         let rt = rt();
         let dir = tempfile::tempdir().unwrap();
         let doc = dir.path().join("essay.qmd");
@@ -4833,6 +5277,7 @@ mod tests {
                 path: path.clone(),
                 ok: true,
                 is_save: true,
+                saved_chars: None,
                 // The user kept typing while the write was in flight.
                 edit_version: app.edit_version + 7,
                 message: "Saved".to_string(),
@@ -4878,6 +5323,355 @@ mod tests {
         assert_eq!(
             app.mirror_snapshot(),
             crate::core::mirror::compute_mirror(&app.journal)
+        );
+    }
+
+    // --- sessions ----------------------------------------------------------
+
+    const PASTED: &str = "The mitochondrion is the powerhouse of the cell because it makes ATP.";
+
+    /// Open `doc` as the binary does, with paste marks kept in `marks`.
+    fn open_session(rt: &tokio::runtime::Runtime, doc: &Path, marks: &Path) -> App {
+        let text = std::fs::read_to_string(doc).unwrap_or_default();
+        let mut app = App::new(text, doc.to_path_buf(), None, rt.handle().clone());
+        app.marks_dir = Some(marks.to_path_buf());
+        // Another test's saved preferences may be visible here; a stricter dial
+        // would raise a teach-back prompt that swallows the typing.
+        app.friction = FrictionPolicy::new(0, 1);
+        app.quarantine.set_thresholds(
+            app.friction.paste_threshold(),
+            app.friction.claim_survival_threshold(),
+        );
+        app.next_teachback = usize::MAX;
+        app.start_session();
+        app.gated = false;
+        app
+    }
+
+    fn type_in(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+    }
+
+    fn save_and_close(mut app: App) {
+        app.save();
+        app.finish_session();
+        assert!(!app.dirty, "save didn't land: {}", app.message);
+    }
+
+    fn saved_journal(doc: &Path) -> Vec<ProcessEvent> {
+        let path = session_store::journal_path(doc).unwrap();
+        let j = session_store::read_journal(&path).unwrap().unwrap();
+        assert_eq!(j.unreadable, 0);
+        j.events
+    }
+
+    fn disclosure(app: &App) -> String {
+        render_disclosure("essay.qmd", &app.journal)
+            .unwrap()
+            .markdown
+    }
+
+    struct Fixture {
+        rt: tokio::runtime::Runtime,
+        dir: tempfile::TempDir,
+        doc: PathBuf,
+        marks: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                rt: rt(),
+                doc: dir.path().join("essay.qmd"),
+                marks: dir.path().join("marks"),
+                dir,
+            }
+        }
+        fn open(&self) -> App {
+            open_session(&self.rt, &self.doc, &self.marks)
+        }
+        fn journal(&self) -> PathBuf {
+            session_store::journal_path(&self.doc).unwrap()
+        }
+    }
+
+    #[test]
+    fn journal_survives_reopening() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        type_in(&mut app, "My own words.");
+        app.log_coach_consult(false);
+        save_and_close(app);
+
+        let mut app = f.open();
+        type_in(&mut app, " More.");
+        assert_eq!(app.mirror_snapshot().coach_consults, 1);
+        assert_eq!(app.mirror_snapshot().composition.typed_chars, 19);
+        assert_eq!(
+            app.mirror_snapshot(),
+            crate::core::mirror::compute_mirror(&app.journal)
+        );
+        let md = disclosure(&app);
+        assert!(md.contains("1 coaching consult"), "{md}");
+        assert!(md.contains("Sessions: 2,"), "{md}");
+        assert!(!md.contains("Not covered"), "{md}");
+        save_and_close(app);
+        assert!(!disclosure(&f.open()).contains("Not covered"));
+    }
+
+    #[test]
+    fn typing_is_journaled_in_bursts() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        app.handle_paste(PASTED);
+        app.buffer.set_cursor(10);
+        type_in(&mut app, "abcdefghij"); // inside the paste: also revises it
+        let count = |k| app.journal.iter().filter(|e| e.kind == k).count();
+        assert_eq!(count(ProcessEventType::TypingBurst), 1);
+        assert_eq!(count(ProcessEventType::RegionRevised), 1);
+        assert_eq!(app.mirror_snapshot().composition.typed_chars, 10);
+    }
+
+    #[test]
+    fn viewing_or_abandoning_a_document_writes_no_journal() {
+        let f = Fixture::new();
+        // Never saved: neither the typing nor its journal is kept.
+        let mut app = f.open();
+        type_in(&mut app, "abandoned");
+        app.maybe_flush_journal();
+        app.finish_session();
+        assert!(!f.journal().exists());
+
+        std::fs::write(&f.doc, "Existing text.").unwrap();
+        let mut app = f.open();
+        app.maybe_flush_journal();
+        app.finish_session();
+        assert!(!f.journal().exists());
+    }
+
+    #[test]
+    fn paste_marks_survive_reopening_and_can_still_be_claimed() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        type_in(&mut app, "Intro. ");
+        app.handle_paste(PASTED);
+        save_and_close(app);
+        let journal = std::fs::read_to_string(f.journal()).unwrap();
+        assert!(!journal.contains("mitochondrion"), "prose in the journal");
+
+        let mut app = f.open();
+        assert_eq!(app.quarantine.regions().len(), 1);
+        assert_eq!(app.quarantine.regions()[0].from, 7);
+        assert!(app.message.contains("1 paste mark restored"));
+        assert_eq!(app.mirror_snapshot().composition.pastes_unclaimed, 1);
+
+        // A second session's paste must not be confused with the first's.
+        app.buffer.set_cursor(app.buffer.len_chars());
+        app.handle_paste("Ribosomes assemble proteins by reading messenger RNA in triplets.");
+        assert_eq!(app.mirror_snapshot().composition.paste_count, 2);
+
+        app.buffer.set_cursor(8);
+        app.attribute_region();
+        let comp = app.mirror_snapshot().composition;
+        assert_eq!((comp.pastes_attributed, comp.pastes_unclaimed), (1, 1));
+        app.buffer.set_cursor(app.buffer.len_chars());
+        app.attribute_region();
+        save_and_close(app);
+
+        // Everything is resolved, so the pasted text is no longer kept.
+        assert_eq!(std::fs::read_dir(&f.marks).unwrap().count(), 0);
+        let app = f.open();
+        assert!(app.quarantine.regions().is_empty());
+        assert_eq!(app.mirror_snapshot().composition.pastes_unclaimed, 0);
+    }
+
+    #[test]
+    fn a_discarded_paste_is_not_left_unresolved() {
+        let f = Fixture::new();
+        std::fs::write(&f.doc, "Mine.").unwrap();
+        let mut app = f.open();
+        app.handle_paste(PASTED);
+        app.maybe_flush_journal(); // recorded, then the edit is abandoned
+        app.finish_session();
+        assert_eq!(saved_journal(&f.doc).len(), 3);
+
+        let comp = f.open().mirror_snapshot().composition;
+        assert_eq!((comp.paste_count, comp.pastes_unclaimed), (0, 0));
+    }
+
+    #[test]
+    fn a_resolution_that_was_discarded_does_not_count() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        app.handle_paste(PASTED);
+        save_and_close(app);
+
+        let mut app = f.open();
+        app.buffer.set_cursor(3);
+        app.attribute_region();
+        assert_eq!(app.mirror_snapshot().composition.pastes_attributed, 1);
+        app.finish_session(); // quit without saving
+
+        let comp = f.open().mirror_snapshot().composition;
+        assert_eq!((comp.pastes_attributed, comp.pastes_unclaimed), (0, 1));
+    }
+
+    #[test]
+    fn edits_made_elsewhere_are_disclosed_and_marks_follow_the_text() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        app.handle_paste(PASTED);
+        save_and_close(app);
+
+        std::fs::write(&f.doc, format!("Added in another editor. {PASTED}")).unwrap();
+        let app = f.open();
+        assert_eq!(app.quarantine.regions()[0].from, 25);
+        let md = disclosure(&app);
+        assert!(md.contains("changed between sessions 1 time(s)"), "{md}");
+
+        // Removed elsewhere: settled once, not on every open.
+        std::fs::write(&f.doc, "Nothing borrowed is left.").unwrap();
+        let mut app = f.open();
+        assert!(app.quarantine.regions().is_empty());
+        assert_eq!(app.mirror_snapshot().composition.pastes_unclaimed, 0);
+        app.finish_session();
+        let n = saved_journal(&f.doc).len();
+        f.open().finish_session();
+        assert_eq!(saved_journal(&f.doc).len(), n);
+    }
+
+    #[test]
+    fn a_damaged_journal_is_set_aside_and_disclosed() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        type_in(&mut app, "Mine.");
+        save_and_close(app);
+        let good = std::fs::read_to_string(f.journal()).unwrap();
+        std::fs::write(f.journal(), format!("{good}{{\"id\":\"tru")).unwrap();
+
+        let mut app = f.open();
+        assert!(app.message.contains("could not be read"), "{}", app.message);
+        type_in(&mut app, " More.");
+        save_and_close(app);
+        let md = disclosure(&f.open());
+        assert!(md.contains("1 journal entries could not be read"), "{md}");
+        assert!(md.contains("**11** characters"), "{md}");
+        let backups = std::fs::read_dir(f.dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+            .count();
+        assert_eq!(backups, 1);
+    }
+
+    #[test]
+    fn save_as_carries_the_journal_and_marks_to_the_new_file() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        app.handle_paste(PASTED);
+        save_and_close(app);
+        let before = saved_journal(&f.doc);
+
+        // The target already has a journal, about the text being replaced.
+        let copy = f.dir.path().join("copy.qmd");
+        std::fs::write(&copy, "old").unwrap();
+        let copy_journal = session_store::journal_path(&copy).unwrap();
+        session_store::append_journal(&copy_journal, &before[..1]).unwrap();
+
+        let mut app = f.open();
+        app.do_save_as(copy.to_str().unwrap());
+        app.do_save_as(copy.to_str().unwrap()); // confirm the overwrite
+        app.finish_session();
+        assert_eq!(saved_journal(&f.doc), before, "the original is untouched");
+        let copied = saved_journal(&copy);
+        assert_eq!(copied[..before.len()], before[..]);
+        for doc in [&f.doc, &copy] {
+            let app = open_session(&f.rt, doc, &f.marks);
+            assert_eq!(app.quarantine.regions().len(), 1, "{}", doc.display());
+        }
+    }
+
+    #[test]
+    fn renaming_a_document_with_its_journal_keeps_its_marks() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        app.handle_paste(PASTED);
+        save_and_close(app);
+
+        let renamed = f.dir.path().join("final.qmd");
+        std::fs::rename(&f.doc, &renamed).unwrap();
+        std::fs::rename(f.journal(), session_store::journal_path(&renamed).unwrap()).unwrap();
+        let app = open_session(&f.rt, &renamed, &f.marks);
+        assert_eq!(app.quarantine.regions().len(), 1);
+        assert!(session_store::load_marks(&f.marks, &renamed).is_some());
+        assert_eq!(std::fs::read_dir(&f.marks).unwrap().count(), 1);
+
+        // On another computer the marks can't follow; say so, don't clear them.
+        let elsewhere = open_session(&f.rt, &renamed, &f.dir.path().join("none"));
+        assert!(elsewhere.message.contains("stay listed as unresolved"));
+        assert_eq!(elsewhere.mirror_snapshot().composition.pastes_unclaimed, 1);
+    }
+
+    #[test]
+    fn a_headless_consult_during_a_session_is_disclosed() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        type_in(&mut app, "Mine.");
+        app.save();
+        app.finish_session();
+        let consult = ProcessEvent {
+            id: "e0".into(),
+            ts: Utc::now().to_rfc3339(),
+            kind: ProcessEventType::CoachConsult,
+            size: None,
+            location: None,
+            meta: Some(Meta::from([("headless".into(), MetaValue::Bool(true))])),
+        };
+        session_store::append_journal(&f.journal(), &[consult]).unwrap();
+        type_in(&mut app, " More.");
+        app.open_disclosure_preview();
+        assert!(app.disclosure_text.contains("1 coaching consult"));
+        assert_eq!(app.mirror_snapshot().composition.typed_chars, 11);
+        app.finish_session();
+        let on_disk = saved_journal(&f.doc);
+        assert_eq!(on_disk, app.journal, "refresh lost or duplicated events");
+    }
+
+    #[test]
+    fn an_unwritable_journal_is_reported_without_blocking_the_save() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.journal()).unwrap(); // can't be read or appended to
+        let mut app = f.open();
+        type_in(&mut app, "Mine.");
+        app.save();
+        app.finish_session();
+        assert_eq!(std::fs::read_to_string(&f.doc).unwrap(), "Mine.");
+        assert!(disclosure(&app).contains("An earlier journal could not be read"));
+    }
+
+    #[test]
+    fn opening_another_document_keeps_the_journals_apart() {
+        let f = Fixture::new();
+        let mut app = f.open();
+        type_in(&mut app, "First.");
+        app.log_coach_consult(false);
+        app.save();
+        while app.io_save_in_flight > 0 {
+            app.drain_io_events();
+        }
+        let other = f.dir.path().join("other.qmd");
+        std::fs::write(&other, "Second.").unwrap();
+        app.do_open(other.to_str().unwrap());
+        assert_eq!(app.mirror_snapshot().coach_consults, 0);
+        assert_eq!(app.journal.len(), 1);
+        assert!(app.message.starts_with("Opened "));
+        assert!(
+            saved_journal(&f.doc)
+                .iter()
+                .any(|e| e.kind == ProcessEventType::CoachConsult)
         );
     }
 

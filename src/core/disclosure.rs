@@ -14,9 +14,9 @@ use crate::core::labels::assert_no_forbidden_labels;
 use crate::core::process_event::{ProcessEvent, ProcessEventType, meta_bool, meta_string};
 
 /// The honest scoping note — friction, not proof (ADR-009). It names the
-/// journal's coverage because the editor's journal is per-session: without
-/// that, a reopened document's record reads as its whole history.
-pub const SCOPING_NOTE: &str = "This is a record of how the piece was written in Whetstone — evidence of process, not proof of authorship. The record is local and self-reported, and is not tamper-evident: anyone with the file can edit or delete entries. It covers only the activity in the journal it was made from: the editor starts a new journal each time a document is opened, so earlier sessions are not included.";
+/// journal's coverage because a journal can be missing, partial, or newer than
+/// the document: without that, it reads as the document's whole history.
+pub const SCOPING_NOTE: &str = "This is a record of how the piece was written in Whetstone — evidence of process, not proof of authorship. The record is local and self-reported, and is not tamper-evident: anyone with the file can edit or delete entries. It covers only the activity in the journal it was made from: anything done outside Whetstone, or before the journal began, is not included.";
 
 /// Composition breakdown derivable from the metadata-only event stream.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -133,12 +133,14 @@ pub fn extract_claim(events: &[ProcessEvent]) -> Option<String> {
     })
 }
 
-/// Session span (first event → last event).
+/// When the recorded work happened, over every session in the journal.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionSpan {
     pub start: Option<String>,
     pub end: Option<String>,
+    /// Time within sessions only — the days between them don't count.
     pub minutes: i64,
+    pub sessions: usize,
 }
 
 pub fn session_span(events: &[ProcessEvent]) -> SessionSpan {
@@ -147,21 +149,82 @@ pub fn session_span(events: &[ProcessEvent]) -> SessionSpan {
     }
     let start = events.first().unwrap().ts.clone();
     let end = events.last().unwrap().ts.clone();
-    let minutes = match (
-        DateTime::parse_from_rfc3339(&start),
-        DateTime::parse_from_rfc3339(&end),
-    ) {
-        (Ok(a), Ok(b)) => {
-            let ms = (b - a).num_milliseconds();
-            ((ms as f64 / 60000.0).round() as i64).max(0)
-        }
-        _ => 0,
-    };
+    let sessions = events
+        .iter()
+        .filter(|e| e.kind == ProcessEventType::SessionStart)
+        .count();
+    // A headless consult can be appended long after the editor closed; it must
+    // not stretch the session before it.
+    let timed: Vec<&ProcessEvent> = events
+        .iter()
+        .filter(|e| sessions == 0 || meta_bool(e.meta.as_ref(), "headless") != Some(true))
+        .collect();
+    let ms: i64 = timed
+        .chunk_by(|_, next| next.kind != ProcessEventType::SessionStart)
+        .map(|s| match (parse_ts(s[0]), parse_ts(s[s.len() - 1])) {
+            (Some(a), Some(b)) => (b - a).num_milliseconds().max(0),
+            _ => 0,
+        })
+        .sum();
     SessionSpan {
         start: Some(start),
         end: Some(end),
-        minutes,
+        minutes: (ms as f64 / 60000.0).round() as i64,
+        sessions: sessions.max(1),
     }
+}
+
+fn parse_ts(e: &ProcessEvent) -> Option<DateTime<chrono::FixedOffset>> {
+    DateTime::parse_from_rfc3339(&e.ts).ok()
+}
+
+/// What the journal knows it is missing: text that predates it, edits made
+/// elsewhere, and entries lost to damage. A reader can't see these gaps from
+/// the totals, so the disclosure has to say them.
+fn coverage_gaps(events: &[ProcessEvent]) -> Vec<String> {
+    let mut notes = Vec::new();
+    // The document's last known length on disk, once a session has recorded it.
+    let mut on_disk: Option<u32> = None;
+    let mut outside_edits = 0u32;
+    let mut lost: Option<u32> = None;
+    let mut lost_unknown = false;
+    for e in events {
+        match (e.kind, e.size) {
+            (ProcessEventType::SessionStart, Some(len)) => {
+                match on_disk {
+                    None if len > 0 => notes.push(format!(
+                        "- The document already contained {len} characters when this record \
+                         began. How they were written is not recorded."
+                    )),
+                    Some(prev) if prev != len => outside_edits += 1,
+                    _ => {}
+                }
+                on_disk = Some(len);
+            }
+            (ProcessEventType::DocumentSaved, Some(len)) => on_disk = Some(len),
+            (ProcessEventType::JournalRecovered, Some(n)) => lost = Some(lost.unwrap_or(0) + n),
+            (ProcessEventType::JournalRecovered, None) => lost_unknown = true,
+            _ => {}
+        }
+    }
+    if outside_edits > 0 {
+        notes.push(format!(
+            "- The document's length changed between sessions {outside_edits} time(s), so it was \
+             edited outside this record."
+        ));
+    }
+    if let Some(n) = lost {
+        notes.push(format!(
+            "- {n} journal entries could not be read and are missing from this record."
+        ));
+    }
+    if lost_unknown {
+        notes.push(
+            "- An earlier journal could not be read, so its activity is missing from this record."
+                .to_string(),
+        );
+    }
+    notes
 }
 
 /// Summary of cloud-coaching usage, derived from `coach_consult` events.
@@ -222,7 +285,14 @@ pub fn render_disclosure(doc_id: &str, events: &[ProcessEvent]) -> Result<Disclo
     ];
 
     if let (Some(s), Some(e)) = (span.start.as_ref(), span.end.as_ref()) {
-        lines.push(format!("Session: {s} → {e} (~{} min)", span.minutes));
+        lines.push(if span.sessions > 1 {
+            format!(
+                "Sessions: {}, {s} → {e} (~{} min in total)",
+                span.sessions, span.minutes
+            )
+        } else {
+            format!("Session: {s} → {e} (~{} min)", span.minutes)
+        });
     }
 
     lines.push(String::new());
@@ -331,6 +401,14 @@ pub fn render_disclosure(doc_id: &str, events: &[ProcessEvent]) -> Result<Disclo
             "- Teach-back checkpoints: **{}**{extra}",
             teach_backs.len()
         ));
+    }
+
+    let gaps = coverage_gaps(events);
+    if !gaps.is_empty() {
+        lines.push(String::new());
+        lines.push("## Not covered by this record".to_string());
+        lines.push(String::new());
+        lines.extend(gaps);
     }
 
     lines.push(String::new());
@@ -469,12 +547,12 @@ mod tests {
 
     #[test]
     fn empty_journal_does_not_claim_ai_was_never_used() {
-        // Reopening a document starts an empty journal, so its disclosure must
-        // not deny coaching that happened in an earlier session.
+        // A journal can be missing or newer than the document, so an empty one
+        // must not deny coaching that happened before it.
         let doc = render_disclosure("essay.qmd", &[]).unwrap();
         assert!(!doc.markdown.contains("No AI assistance was used"));
         assert!(doc.markdown.contains("No AI assistance was recorded"));
-        assert!(doc.markdown.contains("earlier sessions are not included"));
+        assert!(doc.markdown.contains("before the journal began"));
     }
 
     #[test]
@@ -517,6 +595,54 @@ mod tests {
         // 12.5 min rounds half-up to 13 (matches the composer's Math.round).
         assert_eq!(span.minutes, 13);
         assert!(span.minutes >= 12 && span.minutes <= 13);
+    }
+
+    #[test]
+    fn session_time_excludes_the_gaps_between_sessions() {
+        let at = |kind, ts| ev(kind, ts, None, vec![]);
+        let events = vec![
+            at(ProcessEventType::SessionStart, "2026-06-16T10:00:00Z"),
+            at(ProcessEventType::TypingBurst, "2026-06-16T10:10:00Z"),
+            // A headless consult hours later belongs to no session.
+            ev(
+                ProcessEventType::CoachConsult,
+                "2026-06-16T20:00:00Z",
+                None,
+                vec![("headless", MetaValue::Bool(true))],
+            ),
+            at(ProcessEventType::SessionStart, "2026-06-18T09:00:00Z"),
+            at(ProcessEventType::TypingBurst, "2026-06-18T09:05:00Z"),
+        ];
+        let span = session_span(&events);
+        assert_eq!((span.sessions, span.minutes), (2, 15));
+        let doc = render_disclosure("d", &events).unwrap();
+        assert!(doc.markdown.contains("Sessions: 2,"), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn gaps_in_the_record_are_disclosed() {
+        let at = |kind, size| ev(kind, "2026-06-16T10:00:00Z", size, vec![]);
+        use ProcessEventType::{DocumentSaved, JournalRecovered, SessionStart};
+        let clean = vec![
+            at(SessionStart, Some(0)),
+            at(DocumentSaved, Some(500)),
+            at(SessionStart, Some(500)),
+        ];
+        let doc = render_disclosure("d", &clean).unwrap();
+        assert!(!doc.markdown.contains("Not covered"), "{}", doc.markdown);
+
+        let gappy = vec![
+            at(SessionStart, Some(1200)),
+            at(DocumentSaved, Some(1300)),
+            at(SessionStart, Some(4000)),
+            at(JournalRecovered, Some(3)),
+            at(JournalRecovered, None),
+        ];
+        let md = render_disclosure("d", &gappy).unwrap().markdown;
+        assert!(md.contains("already contained 1200 characters"), "{md}");
+        assert!(md.contains("changed between sessions 1 time(s)"), "{md}");
+        assert!(md.contains("3 journal entries could not be read"), "{md}");
+        assert!(md.contains("An earlier journal could not be read"), "{md}");
     }
 
     #[test]
