@@ -39,7 +39,7 @@ irm https://github.com/sjvrensburg/whetstone/releases/latest/download/whetstone-
 
 Or grab an archive from the [latest release](https://github.com/sjvrensburg/whetstone/releases/latest).
 
-**crates.io** (any platform with a Rust 1.85+ toolchain):
+**crates.io** (any platform with a Rust 1.89+ toolchain):
 
 ```sh
 cargo install whetstone-tui
@@ -234,6 +234,28 @@ history (there's no stable key until the file has a path). Only the chat is
 stored — the process journal stays metadata-only and the draft is never written
 here.
 
+## Journal & paste marks across sessions
+
+The process journal is saved beside the document, as
+`<document>.journal.jsonl` (`essay.qmd` → `essay.qmd.journal.jsonl`), so the
+disclosure covers every session and not just the current one. It holds metadata
+only: event types, times, sizes, locations, and your own stated claim. Keep it
+with the document when you move or rename it. It appears once you have saved
+something you wrote; just viewing a file never creates one.
+
+The disclosure also says what the journal can't cover: text that was there
+before the journal began, a document whose length changed between sessions, and
+journal entries that could not be read. A damaged journal is renamed to
+`….bak`, never deleted. *Save as* takes a copy of the journal to the new file.
+
+Unresolved paste marks survive closing the editor too. Measuring how much you
+have rewritten needs the original pasted text, which is not metadata, so it is
+kept apart from the journal: under `$XDG_STATE_HOME/whetstone/paste-marks/`
+(falling back to `~/.local/state/...`; `%LOCALAPPDATA%` on Windows), `0600` on
+Unix, and deleted once every paste in the document is resolved. Those files
+don't travel with the document, so on another computer earlier pastes stay
+listed as unresolved.
+
 ## Outline & navigation
 
 Press **Ctrl+B** (or **View ▸ Outline…**) to open a document outline: every
@@ -286,10 +308,10 @@ bare file path still opens the editor.
 whetstone-tui lint file.qmd                       # Harper diagnostics + fixes
 whetstone-tui lint file.qmd --strict              # exit non-zero if issues found (CI)
 whetstone-tui coach file.qmd --message "…"        # one guarded (+ judged) coach turn
-whetstone-tui coach file.qmd --message "…" --journal events.json   # also journal the consult
+whetstone-tui coach file.qmd --message "…" --journal file.qmd.journal.jsonl   # also journal the consult
 whetstone-tui guard --reply "…" --draft file.qmd  # screen an arbitrary reply
 whetstone-tui ownership --original a.txt --current b.txt   # claim-to-own survival
-whetstone-tui disclosure --journal events.json --doc-id essay.qmd
+whetstone-tui disclosure --journal essay.qmd.journal.jsonl --doc-id essay.qmd
 whetstone-tui export file.qmd --format html       # standalone HTML (no Quarto)
 whetstone-tui export file.qmd --format text       # rendered plain text
 whetstone-tui words file.qmd                      # word/char/line counts (JSON)

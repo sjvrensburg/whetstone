@@ -18,6 +18,7 @@ pub mod log;
 pub mod markdown;
 #[cfg(feature = "screenshots")]
 pub mod screenshot;
+pub mod session_store;
 pub mod ui;
 
 use std::path::PathBuf;

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessEventType {
+    /// A document was opened; `size` is its length in chars at that point.
     SessionStart,
     ClaimSet,
     TypingBurst,
@@ -43,6 +44,12 @@ pub enum ProcessEventType {
     /// so it was dropped from the request context. Surfaces a poisoned history
     /// without ever journaling the prose itself — only a count of screened turns.
     HistoryScreened,
+    /// The document reached disk; `size` is its length in chars. Compared with
+    /// the next `SessionStart` to notice edits made outside Whetstone.
+    DocumentSaved,
+    /// Part of an earlier journal could not be read, so this record is known to
+    /// be incomplete. `size` is the number of lost entries, absent if unknown.
+    JournalRecovered,
 }
 
 /// A scalar metadata value. Prose cannot be expressed here — there is no

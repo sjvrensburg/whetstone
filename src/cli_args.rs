@@ -61,8 +61,9 @@ pub enum Command {
         message: String,
         /// Append a metadata-only `CoachConsult` event to this journal file, so
         /// a later `disclosure` render is honest that the coach was consulted
-        /// headlessly (the agent/CI path is otherwise off-the-books). Creates
-        /// the file if missing; appends to an existing JSON array. The judge
+        /// headlessly (the agent/CI path is otherwise off-the-books). Pass the
+        /// editor's own `<document>.journal.jsonl` to include it there, or any
+        /// JSON array of events. Creates the file if missing. The judge
         /// fail-open path also records a `JudgeUnavailable` event.
         #[arg(long)]
         journal: Option<PathBuf>,
@@ -85,9 +86,9 @@ pub enum Command {
         #[arg(long)]
         current: PathBuf,
     },
-    /// Render a disclosure document from a journal (a JSON array of events).
+    /// Render a disclosure document from a journal.
     Disclosure {
-        /// Path to a JSON array of `ProcessEvent`s.
+        /// The editor's `<document>.journal.jsonl`, or a JSON array of events.
         #[arg(long)]
         journal: PathBuf,
         /// Document id shown in the disclosure (default: the journal path).

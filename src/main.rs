@@ -150,6 +150,7 @@ fn run_tui(file: PathBuf) -> Result<()> {
     }));
 
     let result = run(&mut terminal, &mut app);
+    app.finish_session();
 
     restore()?;
     result
@@ -170,6 +171,7 @@ fn run(terminal: &mut Tui, app: &mut App) -> Result<()> {
     loop {
         app.maybe_lint();
         app.maybe_autosave();
+        app.maybe_flush_journal();
         app.drain_coach_events();
         app.drain_conn_test_events();
         app.drain_compile_events();

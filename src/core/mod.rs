@@ -8,6 +8,7 @@
 pub mod coaching;
 pub mod disclosure;
 pub mod guard;
+pub mod journal;
 pub mod labels;
 pub mod mirror;
 pub mod ngram;

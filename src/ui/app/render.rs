@@ -107,7 +107,11 @@ fn draw_journal(frame: &mut Frame, app: &mut App, area: Rect) {
         Line::raw(""),
     ];
     for e in &app.journal {
-        let ts = e.ts.get(11..19).unwrap_or(&e.ts); // HH:MM:SS
+        // HH:MM:SS, with the date where each session begins.
+        let mut ts = e.ts.get(11..19).unwrap_or(&e.ts).to_string();
+        if e.kind == ProcessEventType::SessionStart {
+            ts = format!("{} {ts}", e.ts.get(..10).unwrap_or_default());
+        }
         let kind = format!("{:?}", e.kind);
         let size = e.size.map(|n| format!(" {n}c")).unwrap_or_default();
         lines.push(Line::from(vec![

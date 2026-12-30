@@ -77,12 +77,20 @@ _whetstone-tui() {
 
     case "${cmd}" in
         whetstone__tui)
-            opts="-h -V --help --version open lint coach guard ownership disclosure export words help"
+            opts="-h -V --log-file --log-level --help --version open lint coach guard ownership disclosure export words help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --log-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --log-level)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;

@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 use whetstone_tui::cli_args::{Command, ExportFormat};
 use whetstone_tui::coach::{CoachClient, CoachConfig};
 use whetstone_tui::core::guard::{screen_chat_reply, screen_injection};
+use whetstone_tui::core::journal::{JournalFormat, parse_journal};
 use whetstone_tui::core::ownership::{is_claimed_to_own, survival_ratio};
-use whetstone_tui::core::process_event::ProcessEvent;
+use whetstone_tui::core::process_event::{ProcessEvent, ProcessEventType};
 use whetstone_tui::core::prompts::build_chat_messages;
 use whetstone_tui::grammar::{Linter, Severity};
 
@@ -232,8 +233,9 @@ fn coach_with(
 }
 
 /// Append a metadata-only `CoachConsult` event (and, on judge fail-open, a
-/// `JudgeUnavailable` event) to a journal file. The file is a JSON array of
-/// `ProcessEvent`s; it is created if missing, or read+extended if present.
+/// `JudgeUnavailable` event) to a journal file: either the editor's own
+/// (`<document>.journal.jsonl`, one event per line) or a JSON array. A missing
+/// file is created in the form its extension implies.
 ///
 /// Prose is never journaled — only the consult outcome, provider, and model —
 /// matching the TUI's `log_coach_consult_with` discipline. `id` and `ts` are
@@ -246,30 +248,31 @@ fn append_coach_consult(
     judge_failed_open: bool,
 ) -> Result<()> {
     use std::collections::BTreeMap;
-    use whetstone_tui::core::process_event::{MetaValue, ProcessEvent, ProcessEventType};
+    use whetstone_tui::core::process_event::MetaValue;
 
     let now = chrono::Utc::now().to_rfc3339();
-    let mut events: Vec<ProcessEvent> = if path.exists() {
-        let data = std::fs::read_to_string(path)
-            .with_context(|| format!("reading journal {}", path.display()))?;
-        // An empty file is a legitimate "no events yet" journal (`touch`), but
-        // anything that fails to parse must be an error: this function rewrites
-        // `path` wholesale, so defaulting to an empty list would replace the
-        // file — a mistyped `--journal essay.qmd` would eat the draft, and a
-        // truncated journal would lose every event recorded before the crash.
-        if data.trim().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str(&data).with_context(|| {
-                format!(
-                    "journal {} must be a JSON array of process events",
-                    path.display()
-                )
-            })?
-        }
+    let data = if path.exists() {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("reading journal {}", path.display()))?
     } else {
-        Vec::new()
+        String::new()
     };
+    let parsed = parse_journal(&data);
+    // An empty file is a legitimate "no events yet" journal (`touch`), but
+    // anything that fails to parse must be an error: a mistyped `--journal
+    // essay.qmd` would write into the draft, and rewriting a truncated journal
+    // would lose every event recorded before the crash.
+    anyhow::ensure!(
+        parsed.unreadable == 0,
+        "journal {} must hold process events, as a JSON array or one per line",
+        path.display()
+    );
+    let lines = if data.trim().is_empty() {
+        path.extension().is_some_and(|e| e == "jsonl")
+    } else {
+        parsed.format == JournalFormat::Lines
+    };
+    let mut events = parsed.events;
     let seq = events.len();
 
     let mut coach_meta: BTreeMap<String, MetaValue> = BTreeMap::new();
@@ -306,6 +309,11 @@ fn append_coach_consult(
         });
     }
 
+    if lines {
+        // Append, never rewrite: the editor may have this journal open.
+        return whetstone_tui::session_store::append_journal(path, &events[seq..])
+            .with_context(|| format!("writing journal {}", path.display()));
+    }
     let out = serde_json::to_string_pretty(&events)?;
     whetstone_tui::fs_util::atomic_write(path, out.as_bytes())
         .with_context(|| format!("writing journal {}", path.display()))?;
@@ -323,8 +331,24 @@ fn ownership(original: &std::path::Path, current: &std::path::Path) -> Result<Va
 
 fn disclosure(journal: &std::path::Path, doc_id: Option<String>) -> Result<Value> {
     let data = read(journal)?;
-    let events: Vec<ProcessEvent> =
-        serde_json::from_str(&data).context("journal must be a JSON array of process events")?;
+    let parsed = parse_journal(&data);
+    let mut events = parsed.events;
+    if parsed.unreadable > 0 {
+        // Nothing readable means this isn't a journal; a partly readable one is
+        // rendered with the loss stated, as the editor would.
+        anyhow::ensure!(
+            !events.is_empty(),
+            "journal must hold process events, as a JSON array or one per line"
+        );
+        events.push(ProcessEvent {
+            id: "recovered".into(),
+            ts: events[events.len() - 1].ts.clone(),
+            kind: ProcessEventType::JournalRecovered,
+            size: Some(parsed.unreadable),
+            location: None,
+            meta: None,
+        });
+    }
     let id = doc_id.unwrap_or_else(|| journal.display().to_string());
     let doc = whetstone_tui::core::disclosure::render_disclosure(&id, &events)
         .map_err(|e| anyhow::anyhow!("disclosure rejected by forbidden-label guard: {e}"))?;
@@ -398,8 +422,7 @@ fn words(file: &std::path::Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use whetstone_tui::core::process_event::ProcessEvent;
-    use whetstone_tui::core::process_event::{MetaValue, ProcessEventType};
+    use whetstone_tui::core::process_event::MetaValue;
 
     #[test]
     fn lint_reports_spelling_with_suggestions() {
@@ -514,6 +537,36 @@ mod tests {
         assert_eq!(events[2].id, "e2");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn headless_commands_share_the_editors_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("essay.qmd.journal.jsonl");
+        let endpoint = whetstone_tui::coach::Endpoint {
+            provider: whetstone_tui::coach::Provider::OpenAi,
+            base_url: "http://localhost".into(),
+            api_key: String::new(),
+            model: "test-model".into(),
+        };
+        append_coach_consult(&path, false, &endpoint, false).unwrap();
+        append_coach_consult(&path, false, &endpoint, true).unwrap();
+        let data = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(data.lines().count(), 3, "one event per line: {data}");
+
+        let out = disclosure(&path, None).unwrap();
+        let md = out["markdown"].as_str().unwrap();
+        assert!(md.contains("2 coaching consults"), "{md}");
+
+        // A truncated line is disclosed when rendering, and never written past.
+        std::fs::write(&path, format!("{data}{{\"id")).unwrap();
+        let out = disclosure(&path, None).unwrap();
+        let md = out["markdown"].as_str().unwrap();
+        assert!(md.contains("1 journal entries could not be read"), "{md}");
+        assert!(append_coach_consult(&path, false, &endpoint, false).is_err());
+
+        std::fs::write(&path, "# An essay, not a journal").unwrap();
+        assert!(disclosure(&path, None).is_err());
     }
 
     #[test]
